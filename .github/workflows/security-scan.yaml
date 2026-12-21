@@ -25,11 +25,20 @@
 #      a secret-dependent gate would block exactly the contributors it exists
 #      to serve.
 #
-# So this is a deliberately secret-free scan: Semgrep (SAST) + Trivy
-# (dependency/filesystem CVEs). It runs identically for maintainers and for
-# fork pull requests. The internal AI-security-review gate stays internal-only
-# and is NOT reproduced here -- publishing Amini's gating logic in a public repo
-# would disclose it as surely as making aminitech/.github public would.
+# So the Semgrep job is secret-free (OSS CLI, named rule packs) and Trivy
+# (dependency/filesystem CVEs) needs no secret either. Both run identically for
+# maintainers and for fork pull requests.
+#
+# REQUIRED CHECK NAMES. Branch protection on main requires exactly
+# `scan / semgrep` and `scan / ai-security-review`. GitHub forms those names as
+# "<caller job id> / <called job name>", so the caller job below MUST be named
+# `scan` and the local reusable workflow MUST keep the job names `semgrep` and
+# `ai-security-review`. Rename either and the required checks never report.
+#
+# AI REVIEW. The internal ai-security-review action is also in the internal
+# aminitech/.github repo, so a public repo cannot call it. The reusable workflow
+# holds a small in-repo reviewer instead. It FAILS CLOSED: with no
+# AWS_BEARER_TOKEN_BEDROCK secret the job fails with a clear message.
 
 name: Security Scan
 
@@ -50,83 +59,15 @@ permissions:
   contents: read
 
 jobs:
-  semgrep:
-    name: semgrep (SAST)
-    runs-on: ubuntu-latest
+  # Job id `scan` + called jobs `semgrep` and `ai-security-review` give the
+  # required check names `scan / semgrep` and `scan / ai-security-review`.
+  scan:
+    uses: ./.github/workflows/reusable-security-scan.yaml
     permissions:
       contents: read
-      security-events: write
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Semgrep
-        run: pip install --disable-pip-version-check semgrep
-
-      # Explicit registry rulesets, NOT `--config auto`: auto asks the Semgrep
-      # service to choose rules for this repo and therefore refuses to run with
-      # `--metrics off` ("Cannot create auto config when metrics are off").
-      # Naming the packs keeps telemetry off AND makes the rule set deterministic,
-      # so a scan result changes only when this file changes. No
-      # SEMGREP_APP_TOKEN is needed, so this works on fork pull requests too.
-      # Findings are reported as SARIF; the step is non-fatal and the gate below
-      # decides what blocks.
-      - name: Run Semgrep
-        run: |
-          semgrep scan \
-            --config p/security-audit \
-            --config p/secrets \
-            --config p/ci \
-            --sarif --output semgrep.sarif \
-            --metrics off \
-            --no-error \
-            .
-
-      - name: Upload SARIF to code scanning
-        uses: github/codeql-action/upload-sarif@v3
-        continue-on-error: true
-        with:
-          sarif_file: semgrep.sarif
-          category: semgrep
-
-      - name: Gate on ERROR-severity findings
-        run: |
-          python - <<'PY'
-          import json, sys, pathlib
-          p = pathlib.Path("semgrep.sarif")
-          if not p.exists():
-              print("no SARIF produced; nothing to gate on")
-              sys.exit(0)
-          sarif = json.loads(p.read_text())
-          blocking = []
-          for run in sarif.get("runs", []):
-              rules = {r.get("id"): r for r in run.get("tool", {}).get("driver", {}).get("rules", [])}
-              for res in run.get("results", []):
-                  lvl = res.get("level") or rules.get(res.get("ruleId"), {}).get("defaultConfiguration", {}).get("level")
-                  if lvl == "error":
-                      loc = res.get("locations", [{}])[0].get("physicalLocation", {})
-                      f = loc.get("artifactLocation", {}).get("uri", "?")
-                      ln = loc.get("region", {}).get("startLine", "?")
-                      blocking.append(f"{f}:{ln}  {res.get('ruleId')}")
-          if blocking:
-              print(f"{len(blocking)} ERROR-severity Semgrep finding(s):")
-              for b in blocking:
-                  print("  -", b)
-              sys.exit(1)
-          print("no ERROR-severity Semgrep findings")
-          PY
-
-      - name: Upload Semgrep SARIF artifact
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: semgrep-sarif
-          path: semgrep.sarif
-          if-no-files-found: ignore
+    # Least privilege: pass only the secret the review needs. No `secrets: inherit`.
+    secrets:
+      AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
 
   dependencies:
     name: trivy (dependencies)
