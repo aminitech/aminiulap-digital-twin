@@ -45,8 +45,11 @@ jobs:
             --no-error \
             .
 
-      - name: Gate on ERROR-severity findings
-        run: python .github/scripts/semgrep_gate.py semgrep.sarif
+      # Report only, as in the org's shared scan: Semgrep findings do not fail
+      # this job. A crashed scan (no SARIF) does. The blocking gate on ERROR
+      # findings runs in the ai-security-review job below.
+      - name: Report ERROR-severity findings
+        run: python .github/scripts/semgrep_gate.py semgrep.sarif --report-only
 
       - name: Upload Semgrep SARIF artifact
         if: always()
@@ -87,6 +90,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Get Semgrep SARIF
+        uses: actions/download-artifact@v8
+        with:
+          name: semgrep-sarif
+          path: sarif-in
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -98,6 +107,10 @@ jobs:
           docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/gitleaks/gitleaks:v8.30.0 \
             git --no-banner --redact --exit-code 1 \
             --log-opts "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" .
+
+      # Blocking gate: any ERROR-severity Semgrep finding fails the review.
+      - name: Gate on Semgrep ERROR findings
+        run: python .github/scripts/semgrep_gate.py sarif-in/semgrep.sarif
 
       - name: AI security review (Amini AWS Bedrock, us-west-2)
         env:

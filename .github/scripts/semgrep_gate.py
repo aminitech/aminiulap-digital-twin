@@ -20,7 +20,7 @@ def blocking(sarif):
     return found
 
 
-def main(path):
+def main(path, report_only=False):
     p = pathlib.Path(path)
     if not p.exists():
         # Fail closed: Semgrep ran with --no-error, so a missing file means it crashed.
@@ -31,10 +31,10 @@ def main(path):
         print(f"{len(found)} ERROR-severity Semgrep finding(s):")
         for b in found:
             print("  -", b)
-        return 1
+        return 0 if report_only else 1
     print("no ERROR-severity Semgrep findings")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1]))
+    sys.exit(main(sys.argv[1], "--report-only" in sys.argv))
