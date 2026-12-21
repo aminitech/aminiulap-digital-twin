@@ -1,0 +1,119 @@
+# Local reusable workflow behind the required checks `scan / semgrep` and
+# `scan / ai-security-review`. See the header of security-scan.yaml: the job
+# names below (`semgrep`, `ai-security-review`) are part of the required check
+# names. Do not rename them.
+name: Reusable - Security Scan
+
+on:
+  workflow_call:
+    secrets:
+      AWS_BEARER_TOKEN_BEDROCK:
+        required: false
+
+permissions: {}
+
+jobs:
+  semgrep:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Same Semgrep version as the org's shared scan.
+      - name: Install Semgrep
+        run: pip install --disable-pip-version-check semgrep==1.171.0
+
+      # OSS CLI with named registry packs, no SEMGREP_APP_TOKEN. NOT
+      # `--config auto`: auto refuses to run with `--metrics off`. Naming the
+      # packs keeps the rule set fixed, so results change only when this file
+      # changes. Works on fork pull requests too.
+      - name: Run Semgrep
+        run: |
+          semgrep scan \
+            --config p/security-audit \
+            --config p/secrets \
+            --config p/ci \
+            --sarif --output semgrep.sarif \
+            --metrics off \
+            --no-error \
+            .
+
+      # Report only, as in the org's shared scan: Semgrep findings do not fail
+      # this job. A crashed scan (no SARIF) does. The blocking gate on ERROR
+      # findings runs in the ai-security-review job below.
+      - name: Report ERROR-severity findings
+        run: python .github/scripts/semgrep_gate.py semgrep.sarif --report-only
+
+      - name: Upload Semgrep SARIF artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: semgrep-sarif
+          path: semgrep.sarif
+          if-no-files-found: ignore
+
+  ai-security-review:
+    needs: semgrep
+    # `always()` keeps a failed semgrep job from skipping the review. A diff
+    # exists only on pull requests. Dependabot runs read the Dependabot secret
+    # store, so the Bedrock secret arrives empty and a fail-closed review would
+    # block a dependency bump that changes no first-party code. A skipped job
+    # still satisfies the required check (same rule as the org's shared scan).
+    # The schedule and manual runs skip the review too: no diff to review.
+    if: ${{ always() && github.event_name == 'pull_request' && github.actor != 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    env:
+      AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+    steps:
+      # FAIL CLOSED. The review is a required check. With no credential the job
+      # fails. It never passes without a review. Fork pull requests get no
+      # secrets from GitHub, so they fail here too. A maintainer re-runs them
+      # from a branch in this repository.
+      - name: Require the Bedrock secret
+        run: |
+          if [ -z "${AWS_BEARER_TOKEN_BEDROCK}" ]; then
+            echo "::error title=ai-security-review fails closed::The secret AWS_BEARER_TOKEN_BEDROCK is not available to this run. Add it as a repository secret, or as an organization secret shared with this repository (Settings > Secrets and variables > Actions). Fork pull requests never get secrets: re-run from a branch in this repository."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Get Semgrep SARIF
+        uses: actions/download-artifact@v8
+        with:
+          name: semgrep-sarif
+          path: sarif-in
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Secrets in the diff stop the job before anything is sent to the model.
+      - name: Scan the diff for secrets (gitleaks)
+        run: |
+          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/gitleaks/gitleaks:v8.30.0 \
+            git --no-banner --redact --exit-code 1 \
+            --log-opts "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" .
+
+      # Blocking gate: any ERROR-severity Semgrep finding fails the review.
+      - name: Gate on Semgrep ERROR findings
+        run: python .github/scripts/semgrep_gate.py sarif-in/semgrep.sarif
+
+      - name: AI security review (Amini AWS Bedrock, us-west-2)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python .github/scripts/ai_security_review.py

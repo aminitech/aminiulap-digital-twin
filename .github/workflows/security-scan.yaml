@@ -1,29 +1,45 @@
-# Security Scan
+# Security Scan (public-safe)
 #
-# Runs Semgrep (SAST -> Semgrep Cloud) and, on pull requests, an AI Security
-# Review that consolidates the Semgrep SARIF + a Trivy/Grype dependency scan +
-# a security-persona review of the diff, posts inline + summary comments and a
-# Check Run, and gates the merge on Critical/High findings.
+# WHY THIS FILE IS NOT THE SHARED REUSABLE WORKFLOW
+# -------------------------------------------------
+# This repository is PUBLIC. The org's shared scan lives in aminitech/.github,
+# which is INTERNAL. GitHub does not let a public repository call a reusable
+# workflow from an internal one, so every run of the previous version failed at
+# the workflow-resolution stage -- 0 seconds, no jobs, before any step existed:
 #
-# Secrets (passed explicitly, not `secrets: inherit`): SEMGREP_APP_TOKEN,
-# AWS_BEARER_TOKEN_BEDROCK.
-# Data flow: the AI review sends the PR diff to Amini's OWN AWS Bedrock account
-# (us-west-2); content stays inside Amini's AWS boundary, not a third-party SaaS.
-# Secrets are scrubbed from the diff with gitleaks before it is sent.
+#     failed to parse workflow: error parsing called workflow
+#     "aminitech/.github/.github/workflows/reusable-security-scan.yaml@<sha>"
+#     : workflow was not found
 #
-# FAILURE SEMANTICS (when a block is expected):
-#  - Semgrep and the Trivy/Grype scanners are non-fatal; their errors never block.
-#  - The AI review is FAIL-CLOSED: if a review is expected but the model backend
-#    returns no successful passes (e.g. Bedrock outage or a bad token) the job
-#    fails and blocks the merge rather than silently passing. Slow calls retry
-#    (adaptive, up to 4) behind a 300s read timeout.
-#  - The gate blocks only on Critical/High findings (gate-threshold); dependency
-#    findings with no upstream fix are reported but do not block.
-# OVERRIDE (gate stuck on infra, not a real finding): an admin can merge past the
-# required check, or temporarily set `run-ai-review: false` (semgrep-only) or
-# `gate-threshold: none` (advisory) via a quick PR, then revert.
+# That is why bumping the pin (v1.5.0 -> v1.6.2 -> v1.7.0 -> v2.1.0) never
+# helped: the pin was never the problem. The break dates from the repo being
+# made public for the open-source scrub, not from any change to the scan.
 #
-# Make "Security Scan / ai-security-review" a required check to block merges.
+# Two further reasons a verbatim copy of the internal workflow would not work
+# here:
+#   1. It requires SEMGREP_APP_TOKEN and AWS_BEARER_TOKEN_BEDROCK. This repo has
+#      no repository secrets, and its AI-review gate is FAIL-CLOSED -- so a
+#      verbatim copy would block every pull request instead of scanning it.
+#   2. GitHub does not expose secrets to pull requests from FORKS. Since this
+#      repo is public specifically so third parties can reproduce the results,
+#      a secret-dependent gate would block exactly the contributors it exists
+#      to serve.
+#
+# So the Semgrep job is secret-free (OSS CLI, named rule packs) and Trivy
+# (dependency/filesystem CVEs) needs no secret either. Both run identically for
+# maintainers and for fork pull requests.
+#
+# REQUIRED CHECK NAMES. Branch protection on main requires exactly
+# `scan / semgrep` and `scan / ai-security-review`. GitHub forms those names as
+# "<caller job id> / <called job name>", so the caller job below MUST be named
+# `scan` and the local reusable workflow MUST keep the job names `semgrep` and
+# `ai-security-review`. Rename either and the required checks never report.
+#
+# AI REVIEW. The internal ai-security-review action is also in the internal
+# aminitech/.github repo, so a public repo cannot call it. The reusable workflow
+# holds a small in-repo reviewer instead. It FAILS CLOSED: with no
+# AWS_BEARER_TOKEN_BEDROCK secret the job fails with a clear message.
+
 name: Security Scan
 
 on:
@@ -39,19 +55,37 @@ concurrency:
   group: "${{ github.workflow }}-${{ github.ref }}"
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
+  # Job id `scan` + called jobs `semgrep` and `ai-security-review` give the
+  # required check names `scan / semgrep` and `scan / ai-security-review`.
   scan:
-    # Pinned to an immutable commit SHA (the release is recorded in the trailing
-    # comment on the uses: line) so the gating logic cannot change under this
-    # repo without a deliberate, reviewed bump.
-    uses: aminitech/.github/.github/workflows/reusable-security-scan.yaml@b9b7ac800404d97e72e3761d82507ac3c07be6a6 # v2.1.0
+    uses: ./.github/workflows/reusable-security-scan.yaml
     permissions:
       contents: read
-      pull-requests: write
-      checks: write
-    with:
-      gate-threshold: high
-    # Least privilege: pass only the secrets the scan needs.
+    # Least privilege: pass only the secret the review needs. No `secrets: inherit`.
     secrets:
-      SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
       AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+
+  dependencies:
+    name: trivy (dependencies)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      # Blocks on CRITICAL/HIGH that have a fix available. Unfixed findings are
+      # reported but do not block -- matching the internal scan's posture, where
+      # a dependency finding with no upstream fix is information, not a gate.
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
