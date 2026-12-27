@@ -8,8 +8,21 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    # Version updates wait 7 days after a release (Dependabot's implicit default
+    # is 3): a hijacked release is usually caught and pulled within days.
+    # Security updates ignore cooldown. Our own packages are excluded so internal
+    # releases arrive at once (DSO-1389).
+    cooldown:
+      default-days: 7
+      exclude:
+        - "aminitech/*"
     groups:
       github-actions:
         patterns:
           - "*"
+    # The Security Scan workflow is bumped centrally, together with the scan
+    # runner group's list of allowed refs: a ref missing from that list leaves the
+    # repository's scans queued (onprem-infra terraform/network/runner-scan).
+    ignore:
+      - dependency-name: "aminitech/.github/.github/workflows/reusable-security-scan.yaml"
 # === END STANDARD CONFIG ===
